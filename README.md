@@ -122,7 +122,7 @@ Preserving:
 python3 -m pytest test_tqft.py -v
 ```
 
-All 37 tests pass.
+The full test suite passes.
 
 ## Files
 

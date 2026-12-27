@@ -18,8 +18,11 @@ This is the mathematics of process theories — how things transform.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
 import numpy as np
 
 
@@ -159,8 +162,63 @@ class TQFT:
     def __init__(self, name: str, state_dim: int = 2):
         self.name = name
         self.state_dim = state_dim
-        self._state_spaces: Dict[str, np.ndarray] = {}
-        self._linear_maps: Dict[str, np.ndarray] = {}
+        self._state_spaces: Dict[bytes, np.ndarray] = {}
+        self._linear_maps: Dict[bytes, np.ndarray] = {}
+
+    @staticmethod
+    def _canonical_descriptor(descriptor: Dict[str, Any]) -> bytes:
+        """Serialize a versioned descriptor without process-local state."""
+        return json.dumps(
+            descriptor,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+
+    @staticmethod
+    def _manifold_descriptor(manifold: Manifold) -> Dict[str, Any]:
+        """Return the complete structural identity of a manifold."""
+        return {
+            "components": manifold.components,
+            "dimension": manifold.dimension,
+            "name": manifold.name,
+        }
+
+    @staticmethod
+    def _descriptor_digest(descriptor: Dict[str, Any]) -> bytes:
+        """Hash a canonical descriptor into stable seed material."""
+        return hashlib.sha256(TQFT._canonical_descriptor(descriptor)).digest()
+
+    def _state_space_descriptor(self, manifold: Manifold) -> Dict[str, Any]:
+        return {
+            "domain": "agent-tqft.state-space.v1",
+            "manifold": self._manifold_descriptor(manifold),
+            "state_dim": self.state_dim,
+        }
+
+    def _linear_map_descriptor(self, cobordism: Cobordism) -> Dict[str, Any]:
+        return {
+            "cobordism": {
+                "dimension": cobordism.dimension,
+                "genus": cobordism.genus,
+                "name": cobordism.name,
+                "source": self._manifold_descriptor(cobordism.source),
+                "target": self._manifold_descriptor(cobordism.target),
+            },
+            "domain": "agent-tqft.linear-map.v1",
+            "state_dim": self.state_dim,
+        }
+
+    def _state_space_key(self, manifold: Manifold) -> bytes:
+        return self._canonical_descriptor(self._state_space_descriptor(manifold))
+
+    def _linear_map_key(self, cobordism: Cobordism) -> bytes:
+        return self._canonical_descriptor(self._linear_map_descriptor(cobordism))
+
+    def _linear_map_seed(self, cobordism: Cobordism) -> int:
+        digest = self._descriptor_digest(self._linear_map_descriptor(cobordism))
+        return int.from_bytes(digest[:16], "big")
     
     def assign_state_space(self, manifold: Manifold) -> np.ndarray:
         """
@@ -168,13 +226,14 @@ class TQFT:
         
         Z(M) = V^{⊗c} where c = number of components.
         """
-        if manifold.name in self._state_spaces:
-            return self._state_spaces[manifold.name]
+        cache_key = self._state_space_key(manifold)
+        if cache_key in self._state_spaces:
+            return self._state_spaces[cache_key]
         
         # Each component gets a state_dim-dimensional space
         dim = self.state_dim ** manifold.components
         space = np.eye(dim)  # Represent as identity (basis)
-        self._state_spaces[manifold.name] = space
+        self._state_spaces[cache_key] = space
         return space
     
     def assign_linear_map(
@@ -187,8 +246,9 @@ class TQFT:
         
         Z(W): Z(source) → Z(target)
         """
-        if cobordism.name in self._linear_maps:
-            return self._linear_maps[cobordism.name]
+        cache_key = self._linear_map_key(cobordism)
+        if cache_key in self._linear_maps:
+            return self._linear_maps[cache_key]
         
         src_dim = self.state_dim ** cobordism.source.components
         tgt_dim = self.state_dim ** cobordism.target.components
@@ -196,11 +256,11 @@ class TQFT:
         if matrix is not None:
             lin_map = matrix
         else:
-            # Default: random map (for demo purposes)
-            rng = np.random.default_rng(hash(cobordism.name) % 2**31)
+            # Stable demo map: descriptor-bound and replayable across processes.
+            rng = np.random.Generator(np.random.PCG64(self._linear_map_seed(cobordism)))
             lin_map = rng.standard_normal((tgt_dim, src_dim))
         
-        self._linear_maps[cobordism.name] = lin_map
+        self._linear_maps[cache_key] = lin_map
         return lin_map
     
     def evaluate(self, cobordism: Cobordism, state: np.ndarray) -> np.ndarray:
